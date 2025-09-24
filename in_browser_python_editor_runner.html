@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Python Editor & Runner — In-browser</title>
+  <style>
+    html,body{height:100%;margin:0;font-family:Inter, system-ui, Arial}
+    .app{display:flex;flex-direction:column;height:100vh}
+    header{display:flex;align-items:center;gap:12px;padding:10px;background:linear-gradient(90deg,#0f172a,#061224);color:#fff}
+    header h1{font-size:16px;margin:0}
+    .toolbar{display:flex;gap:8px;margin-left:auto}
+    button{padding:8px 12px;border-radius:8px;border:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.03);color:#fff;cursor:pointer}
+    button.secondary{background:#eef2ff;color:#0b1220;border:0}
+    main{display:flex;flex:1;overflow:hidden}
+    #editor{width:60%;height:100%;}
+    .right{width:40%;display:flex;flex-direction:column;border-left:1px solid #e6edf3}
+    .panel{padding:10px;flex:1;display:flex;flex-direction:column}
+    .output{background:#0b1220;color:#e6eef7;padding:12px;border-radius:8px;flex:1;overflow:auto;white-space:pre-wrap}
+    .small{font-size:13px;color:#666}
+    footer{padding:8px;background:#fafafa;border-top:1px solid #eee;font-size:13px}
+    select, input[type=file]{padding:6px;border-radius:6px}
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h1>Python Editor & Runner — In-browser</h1>
+      <div class="toolbar">
+        <button id="runBtn">Run ▶</button>
+        <button id="stopBtn">Stop ⛔</button>
+        <button id="loadExample">Example</button>
+        <button id="saveBtn">Save</button>
+        <button id="downloadBtn">Download .py</button>
+        <input id="fileInput" type="file" accept=".py" style="display:none" />
+        <button id="openBtn">Open file</button>
+      </div>
+    </header>
+
+    <main>
+      <div id="editor"></div>
+
+      <div class="right">
+        <div class="panel">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+            <div><strong>Output</strong> <span class="small">(stdout & stderr)</span></div>
+            <div class="small">Pyodide (runs fully in your browser)</div>
+          </div>
+          <div id="output" class="output">Ready. Click Run to execute your code.</div>
+        </div>
+        <div class="panel" style="flex:0 0 120px;border-top:1px solid #eee">
+          <div style="display:flex;gap:8px;align-items:center">
+            <label class="small">Memory name:</label>
+            <input id="memName" value="default" />
+            <button id="loadMem">Load</button>
+            <button id="delMem">Delete</button>
+            <label style="margin-left:auto" class="small">Pyodide status: <span id="status">Loading...</span></label>
+          </div>
+          <div style="margin-top:8px" class="small">Tips: use <code>print()</code>, install pure-python packages with <code>micropip</code>, and avoid heavy binary packages.</div>
+        </div>
+      </div>
+    </main>
+
+    <footer>
+      This editor uses Ace and Pyodide (Python in WebAssembly). Everything runs locally in your browser — nothing is sent to a server.
+    </footer>
+  </div>
+
+  <!-- Libraries from CDNs -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/ace/1.4.14/ace.js" integrity="" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/pyodide/v0.23.4/full/pyodide.js"></script>
+
+  <script>
+    // Basic editor setup (Ace)
+    const editor = ace.edit("editor");
+    editor.setTheme("ace/theme/monokai");
+    editor.session.setMode("ace/mode/python");
+    editor.setOptions({fontSize:14,enableBasicAutocompletion:true,enableLiveAutocompletion:true});
+
+    // Starter code
+    const starter = `# Hello — try a simple script
+for i in range(5):
+    print('line', i)
+
+# Install tiny packages (pure Python) with micropip
+# import micropip
+# await micropip.install('prettytable')
+`;
+    editor.setValue(starter, -1);
+
+    // UI elements
+    const runBtn = document.getElementById('runBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const outputEl = document.getElementById('output');
+    const statusEl = document.getElementById('status');
+    const saveBtn = document.getElementById('saveBtn');
+    const loadExampleBtn = document.getElementById('loadExample');
+    const downloadBtn = document.getElementById('downloadBtn');
+    const openBtn = document.getElementById('openBtn');
+    const fileInput = document.getElementById('fileInput');
+    const memName = document.getElementById('memName');
+    const loadMem = document.getElementById('loadMem');
+    const delMem = document.getElementById('delMem');
+
+    // Pyodide loader and state
+    let pyodide = null;
+    let running = false;
+    let currentTask = null;
+
+    async function loadPyodideAndPackages(){
+      statusEl.textContent = 'Loading Pyodide...';
+      pyodide = await loadPyodide({indexURL: 'https://cdn.jsdelivr.net/pyodide/v0.23.4/full/'});
+      statusEl.textContent = 'ready';
+    }
+    loadPyodideAndPackages();
+
+    function setOutput(text, isError=false){
+      const prefix = isError ? '\n[stderr] ' : '';
+      outputEl.textContent = text;
+    }
+
+    function indentCode(code, n=4){
+      return code.split('\n').map(line => (line ? ' '.repeat(n)+line : '')).join('\n');
+    }
+
+    async function runCode(){
+      if(!pyodide){ alert('Pyodide still loading.'); return; }
+      if(running){ alert('A run is already in progress. Click Stop to cancel.'); return; }
+      running = true;
+      runBtn.disabled = true; stopBtn.disabled = false; statusEl.textContent = 'running';
+
+      outputEl.textContent = 'Running...';
+      const userCode = editor.getValue();
+
+      // Prepare wrapper to capture stdout & stderr
+      const wrapper = `import sys, io\n_old_out = sys.stdout\n_old_err = sys.stderr\nsys.stdout = io.StringIO()\nsys.stderr = io.StringIO()\ntry:\n${indentCode(userCode)}\nfinally:\n    stdout_val = sys.stdout.getvalue()\n    stderr_val = sys.stderr.getvalue()\n    sys.stdout = _old_out\n    sys.stderr = _old_err\n`;
+
+      try{
+        // Run the wrapper
+        await pyodide.runPythonAsync(wrapper);
+        // Get captured values from pyodide globals
+        const stdout_val = pyodide.globals.get('stdout_val') ?? '';
+        const stderr_val = pyodide.globals.get('stderr_val') ?? '';
+        const combined = (stdout_val ? stdout_val : '') + (stderr_val ? ('\n[stderr]\n'+stderr_val) : '');
+        setOutput(combined || '[no output]');
+      }catch(err){
+        setOutput(String(err), true);
+      }finally{
+        running = false;
+        runBtn.disabled = false; stopBtn.disabled = true; statusEl.textContent = 'ready';
+      }
+    }
+
+    // Simple stop mechanism: Pyodide doesn't provide preemptive interruption easily
+    // So we flag running=false and inform user; for now we reload Pyodide to cancel long tasks.
+    async function stopExecution(){
+      if(!running){ return; }
+      setOutput('Stopping...');
+      try{
+        // Reload pyodide to cancel any running code (heavy but effective)
+        statusEl.textContent = 'reloading (stopping)';
+        await loadPyodideAndPackages();
+        setOutput('Execution stopped by reloading Pyodide.');
+      }catch(e){
+        setOutput('Failed to stop: '+String(e), true);
+      }finally{
+        running = false; runBtn.disabled=false; stopBtn.disabled=true; statusEl.textContent='ready';
+      }
+    }
+
+    runBtn.addEventListener('click', runCode);
+    stopBtn.addEventListener('click', stopExecution);
+    stopBtn.disabled = true;
+
+    // Save to localStorage
+    saveBtn.addEventListener('click', ()=>{
+      const key = memName.value || 'default';
+      localStorage.setItem('pyeditor:'+key, editor.getValue());
+      alert('Saved to memory: '+key);
+    });
+    loadMem.addEventListener('click', ()=>{
+      const key = memName.value || 'default';
+      const v = localStorage.getItem('pyeditor:'+key);
+      if(v===null){ alert('No saved memory with name: '+key); return; }
+      editor.setValue(v, -1);
+    });
+    delMem.addEventListener('click', ()=>{
+      const key = memName.value || 'default';
+      localStorage.removeItem('pyeditor:'+key);
+      alert('Deleted memory: '+key);
+    });
+
+    // Example loader
+    loadExampleBtn.addEventListener('click', ()=>{
+      const ex = `# Fibonacci + simple plot (text-only)\ndef fib(n):\n    a,b = 0,1\n    for _ in range(n):\n        a,b = b,a+b\n        print(a)\n\nfib(10)`;
+      editor.setValue(ex,-1);
+    });
+
+    // Download as .py
+    downloadBtn.addEventListener('click', ()=>{
+      const blob = new Blob([editor.getValue()], {type: 'text/x-python'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = 'script.py'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+    });
+
+    // Open file
+    openBtn.addEventListener('click', ()=> fileInput.click());
+    fileInput.addEventListener('change', (ev)=>{
+      const f = ev.target.files[0];
+      if(!f) return;
+      const reader = new FileReader();
+      reader.onload = e => editor.setValue(e.target.result, -1);
+      reader.readAsText(f);
+    });
+
+    // Simple autosave every 30s
+    setInterval(()=>{
+      localStorage.setItem('pyeditor:autosave', editor.getValue());
+    }, 30000);
+
+    // On load, restore autosave
+    window.addEventListener('load', ()=>{
+      const v = localStorage.getItem('pyeditor:autosave');
+      if(v) editor.setValue(v, -1);
+    });
+  </script>
+</body>
+</html>
